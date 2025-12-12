@@ -9,9 +9,9 @@ INCLUDE_DIR = include
 
 SRC_DIR   := src
 #INC_DIR   := ./include
-OPTIMISE  := -O3
+OPTIMISE  := -O0
 # Note: Using -G makes the GPU kernel 16x slower!
-DEBUG     := -g -DDEDISP_DEBUG=$(DEDISP_DEBUG) #-G
+DEBUG     := -g -DDEDISP_DEBUG=$(DEDISP_DEBUG) 
 
 INCLUDE   := -I$(SRC_DIR) -I$(THRUST_DIR)
 LIB       := -L$(CUDA_DIR)/$(LIB_ARCH) -lcudart -lstdc++

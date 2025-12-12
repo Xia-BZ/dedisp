@@ -156,3 +156,38 @@ bool copy_device_to_device_2d(T* dst, gpu_size_t dst_stride,
 	//#endif
 	return true;
 }
+
+// 统一内存管理函数 - 新增
+template<typename T>
+bool malloc_unified(T*& addr, gpu_size_t count) {
+	cudaError_t error = cudaMallocManaged((void**)&addr, count*sizeof(T));
+	if( error != cudaSuccess ) {
+		return false;
+	}
+	return true;
+}
+
+template<typename T>
+void free_unified(T*& addr) {
+	cudaFree(addr);
+	addr = 0;
+}
+
+// 统一内存预取函数 - 优化性能
+template<typename T>
+bool prefetch_unified_to_device(T* addr, gpu_size_t count, int device=0) {
+	cudaError_t error = cudaMemPrefetchAsync(addr, count*sizeof(T), device);
+	if( error != cudaSuccess ) {
+		return false;
+	}
+	return true;
+}
+
+template<typename T>
+bool prefetch_unified_to_host(T* addr, gpu_size_t count) {
+	cudaError_t error = cudaMemPrefetchAsync(addr, count*sizeof(T), cudaCpuDeviceId);
+	if( error != cudaSuccess ) {
+		return false;
+	}
+	return true;
+}

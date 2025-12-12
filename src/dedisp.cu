@@ -505,12 +505,35 @@ dedisp_error dedisp_execute_guru(const dedisp_plan  plan,
 	}
 	
 	bool using_host_memory;
+	bool using_external_unified_memory = false;
+	
+	// 检查用户是否传入了统一内存指针（当使用DEVICE_POINTERS flag时）
+	if( flags & DEDISP_DEVICE_POINTERS && out != 0 ) {
+		// 检测指针是否为统一内存
+		cudaPointerAttributes attributes;
+		cudaError_t ptr_error = cudaPointerGetAttributes(&attributes, out);
+		if( ptr_error == cudaSuccess ) {
+			// 检查是否为统一内存（managed memory）
+#if CUDART_VERSION >= 10000
+			if( attributes.type == cudaMemoryTypeManaged ) {
+				using_external_unified_memory = true;
+			}
+#else
+			// 对于较老的CUDA版本，检查是否同时可从host和device访问
+			if( attributes.memoryType == cudaMemoryTypeHost && 
+			    attributes.devicePointer != NULL ) {
+				using_external_unified_memory = true;
+			}
+#endif
+		}
+	}
+	
+	// 检查flag组合的有效性
 	if( flags & DEDISP_HOST_POINTERS && flags & DEDISP_DEVICE_POINTERS ) {
 		throw_error(DEDISP_INVALID_FLAG_COMBINATION);
 	}
-	else {
-		using_host_memory = !(flags & DEDISP_DEVICE_POINTERS);
-	}
+	
+	using_host_memory = !(flags & DEDISP_DEVICE_POINTERS);
 	
 	// Copy the lookup tables to constant memory on the device
 	// TODO: This was much tidier, but thanks to CUDA's insistence on
@@ -603,6 +626,7 @@ dedisp_error dedisp_execute_guru(const dedisp_plan  plan,
 	thrust::device_vector<dedisp_word> d_transposed_buf;
 	thrust::device_vector<dedisp_word> d_unpacked_buf;
 	thrust::device_vector<dedisp_byte> d_out_buf;
+	
 	// Allocate temporary buffers on the device where necessary
 	if( using_host_memory || !friendly_in_stride ) {
 		try { d_in_buf.resize(in_count_gulp_max); }
@@ -612,7 +636,18 @@ dedisp_error dedisp_execute_guru(const dedisp_plan  plan,
 	else {
 		d_in = (dedisp_word*)in;
 	}
-	if( using_host_memory ) {
+	
+	if( using_external_unified_memory ) {
+		// 用户传入了统一内存指针，直接使用
+		d_out = out;
+		
+		// 预取到GPU提升性能
+		dedisp_size total_out_size = nsamps_computed * out_bytes_per_sample * dm_count;
+		int device_idx;
+		cudaGetDevice(&device_idx);
+		prefetch_unified_to_device<dedisp_byte>(out, total_out_size, device_idx);
+	}
+	else if( using_host_memory ) {
 		try { d_out_buf.resize(out_count_gulp_max); }
 		catch(...) { throw_error(DEDISP_MEM_ALLOC_FAILED); }
 		d_out = thrust::raw_pointer_cast(&d_out_buf[0]);
@@ -853,6 +888,17 @@ dedisp_error dedisp_execute_guru(const dedisp_plan  plan,
 						thrust::raw_pointer_cast(&d_scrunched_dm_list[0]);
 					
 					// TODO: Is this how the nsamps vars need to change?
+					// 计算正确的输出偏移
+					dedisp_byte* d_out_ptr;
+					if( using_external_unified_memory ) {
+						// 对于统一内存，使用完整的输出偏移
+						d_out_ptr = d_out + scrunch_start * out_stride + 
+						           gulp_samp_idx * out_bytes_per_sample / cur_scrunch;
+					} else {
+						// 对于原有逻辑，使用gulp内的偏移
+						d_out_ptr = d_out + scrunch_start * out_stride_gulp_bytes;
+					}
+					
 					if( !dedisperse(//&d_transposed[scrunch_offset],
 					                &d_unpacked[scrunch_offset],
 					                nsamps_padded_gulp / cur_scrunch,
@@ -863,8 +909,8 @@ dedisp_error dedisp_execute_guru(const dedisp_plan  plan,
 					                d_scrunched_dm_list_ptr,
 					                scrunch_count, // dm_count
 					                1,
-					                d_out + scrunch_start*out_stride_gulp_bytes,
-					                out_stride_gulp_samples,
+					                d_out_ptr,
+					                using_external_unified_memory ? out_stride : out_stride_gulp_samples,
 					                out_nbits,
 					                1, 0, 0, 0, 0) ) {
 						throw_error(DEDISP_INTERNAL_GPU_ERROR);
@@ -876,6 +922,15 @@ dedisp_error dedisp_execute_guru(const dedisp_plan  plan,
 		}
 		else {
 			// Perform direct dedispersion without scrunching
+			dedisp_byte* d_out_ptr;
+			if( using_external_unified_memory ) {
+				// 对于统一内存，计算正确的输出偏移
+				d_out_ptr = d_out + gulp_samp_idx * out_bytes_per_sample;
+			} else {
+				// 对于原有逻辑，使用gulp内的指针
+				d_out_ptr = d_out;
+			}
+			
 			if( !dedisperse(//d_transposed,
 			                d_unpacked,
 			                nsamps_padded_gulp,
@@ -886,8 +941,8 @@ dedisp_error dedisp_execute_guru(const dedisp_plan  plan,
 			                thrust::raw_pointer_cast(&plan->d_dm_list[first_dm_idx]),
 			                dm_count,
 			                1,
-			                d_out,
-			                out_stride_gulp_samples,
+			                d_out_ptr,
+			                using_external_unified_memory ? out_stride : out_stride_gulp_samples,
 			                out_nbits,
 			                1, 0, 0, 0, 0) ) {
 				throw_error(DEDISP_INTERNAL_GPU_ERROR);
@@ -900,7 +955,13 @@ dedisp_error dedisp_execute_guru(const dedisp_plan  plan,
 		kernel_timer.stop();
 #endif
 		// Copy output back to host memory if necessary
-		if( using_host_memory ) {
+		if( using_external_unified_memory ) {
+			// 用户提供的统一内存，GPU结果已经直接在用户的内存中
+			// 预取到CPU提升后续CPU访问性能
+			dedisp_size total_out_size = nsamps_computed * out_bytes_per_sample * dm_count;
+			// prefetch_unified_to_host<dedisp_byte>(out, total_out_size);
+		}
+		else if( using_host_memory ) {
 			dedisp_size gulp_samp_byte_idx = gulp_samp_idx * out_bytes_per_sample;
 			dedisp_size nsamp_bytes_computed_gulp = nsamps_computed_gulp * out_bytes_per_sample;
 #ifdef DEDISP_BENCHMARK
@@ -967,6 +1028,14 @@ dedisp_error dedisp_execute_guru(const dedisp_plan  plan,
 	
 	if( !(flags & DEDISP_ASYNC) ) {
 		cudaStreamSynchronize(stream);
+	}
+	
+	// 如果使用外部统一内存，执行最终预取优化
+	if( using_external_unified_memory ) {
+		// 用户提供的统一内存，GPU结果已经直接可用
+		// 预取到主机提升CPU访问性能
+		dedisp_size total_out_size = nsamps_computed * out_bytes_per_sample * dm_count;
+		// prefetch_unified_to_host<dedisp_byte>(out, total_out_size);
 	}
 	
 	// Phew!
